@@ -66,12 +66,6 @@ Users can add it to their `deps.edn`:
 {:deps {org.clojars.fgasperino/csp-clj {:mvn/version "0.1.0"}}}
 ```
 
-## Files Changed/Created
-
-- **`deps.edn`** - Added `:lib`, `:version`, and `:build` alias
-- **`build.clj`** - Build script with jar, install, deploy tasks
-- **`.gitignore`** - Added target/, *.jar, pom.xml
-
 ## Version Management
 
 To release a new version:

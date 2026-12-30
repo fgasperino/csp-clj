@@ -2,7 +2,8 @@
   (:require
    [clojure.test :refer [deftest is testing]]
    [csp-clj.channels :as channels]
-   [csp-clj.protocols.channel :as channel-protocol]))
+   [csp-clj.protocols.channel :as channel-protocol]
+   [csp-clj.protocols.selectable :as selectable]))
 
 (deftest ^:unit multiplex-tests
 
@@ -346,3 +347,68 @@
           (is (= (range 10)
                  (vec (repeatedly 10 #(channels/take! t 500))))
               "===> each tap receives all values in order"))))))
+
+(deftest ^:functional multiplex-untap-release-tests
+
+  (testing "removing a tap releases a dispatcher blocked on it"
+
+    (doseq [remove! [(fn [m tap] (channels/untap! m tap))
+                     (fn [m _] (channels/untap-all! m))]]
+      (let [source (channels/create)
+            m (channels/multiplex source)
+            slow (channels/create)
+            fast (channels/create 10)]
+
+        (channels/tap! m slow)
+        (is (true? (channels/put! source 1 500)))
+        (Thread/sleep 20)
+
+        (remove! m slow)
+        (channels/tap! m fast)
+
+        (is (true? (channels/put! source 2 500)))
+        (is (= 2 (channels/take! fast 500)))
+        (is (false? (channels/closed? slow)))
+        (is (= :timeout (channels/take! slow 20)) "abandoned value is not delivered")
+        (channels/close! source))))
+
+  (testing "removing another tap does not disturb a blocked delivery"
+    (let [source (channels/create)
+          m (channels/multiplex source)
+          slow (channels/create)
+          other (channels/create 10)]
+
+      (channels/tap! m slow)
+      (is (true? (channels/put! source 1 500)))
+      (Thread/sleep 20)
+      (channels/tap! m other)
+      (channels/untap! m other)
+
+      (is (= 1 (channels/take! slow 500)))
+      (channels/close! source))))
+
+(deftest ^:unit multiplex-wrapper-tap-tests
+
+  (testing "a tap that delegates to another channel receives each value once"
+    (let [inner (channels/create 10)
+          ;; Reports "would block" to the first attempt, then delegates, so the
+          ;; delivery completes in select! with the inner channel as the result.
+          wrapper (reify
+                    channel-protocol/Channel
+                    (put! [_ _ _] :timeout)
+                    (take! [_] (channels/take! inner))
+                    (close! [_] (channels/close! inner))
+                    (closed? [_] (channels/closed? inner))
+                    selectable/Selectable
+                    (try-nonblock! [_ op value]
+                      (selectable/try-nonblock! inner op value))
+                    (wait! [_ waiter] (selectable/wait! inner waiter))
+                    (cancel-wait! [_ waiter] (selectable/cancel-wait! inner waiter)))
+          source (channels/create)
+          m (channels/multiplex source)]
+
+      (channels/tap! m wrapper)
+      (is (true? (channels/put! source :v 500)))
+      (is (= :v (channels/take! inner 500)))
+      (is (= :timeout (channels/take! inner 50)))
+      (channels/close! source))))

@@ -498,3 +498,30 @@
             "===> can still take from a-ch after source close")
 
         (channels/close! a-ch)))))
+
+(deftest ^:functional pubsub-closed-subscriber-cleanup-tests
+
+  (testing "topics whose subscribers were closed are removed on the next publish"
+    (let [source (channels/create)
+          p (channels/pub! source :t)
+          ^java.util.Map topics (:topic-mults p)]
+
+      (dotimes [i 100]
+        (let [ch (channels/create 1)]
+          (channels/sub! p i ch)
+          (channels/close! ch)
+          (is (true? (channels/put! source {:t i} 500)))))
+
+      (loop [tries 100]
+        (when (and (pos? tries) (not (.isEmpty topics)))
+          (Thread/sleep 10)
+          (recur (dec tries))))
+      (is (.isEmpty topics))
+
+      (testing "and can be subscribed to again"
+        (let [ch (channels/create 1)]
+          (channels/sub! p 0 ch)
+          (channels/put! source {:t 0} 500)
+          (is (= {:t 0} (channels/take! ch 500)))))
+
+      (channels/close! source))))

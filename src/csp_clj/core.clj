@@ -38,6 +38,31 @@
    See also: csp-clj.buffers.fixed/create"
   buffers/fixed-buffer)
 
+(def dropping-buffer
+  "Creates a buffer that discards new values when at capacity. Puts never block.
+
+   Parameters:
+     - capacity: positive integer for buffer size
+
+   Example:
+     (channel (dropping-buffer 10))
+
+   See also: csp-clj.buffers.dropping/create"
+  buffers/dropping-buffer)
+
+(def sliding-buffer
+  "Creates a buffer that discards the oldest value when at capacity. Puts never
+   block.
+
+   Parameters:
+     - capacity: positive integer for buffer size
+
+   Example:
+     (channel (sliding-buffer 10))
+
+   See also: csp-clj.buffers.sliding/create"
+  buffers/sliding-buffer)
+
 (def channel
   "Creates a new channel.
    
@@ -46,7 +71,7 @@
    channel of that size.
    
    Parameters:
-     - capacity: positive integer for buffer size (optional)
+     - capacity: positive integer for buffer size, or a buffer (optional)
    
    Returns:
      A channel implementing csp-clj.protocols.channel/Channel
@@ -180,8 +205,8 @@ Returns:
    Returns the channel immediately (non-blocking).
    
    Parameters:
+     - ch: channel (optional, creates a buffered channel if omitted)
      - coll: collection of values to put
-     - ch: channel (optional, creates buffered channel if omitted)
      - close?: if true (default), closes channel when done
    
    Returns:
@@ -201,7 +226,7 @@ Returns:
    from the source channel and distributes each value to all registered
    tap channels. If a tap channel blocks (buffer full or unbuffered), the
    mult blocks from taking the next value until all taps have accepted
-   (backpressure).
+   (backpressure). Removing a blocking tap with untap! releases it.
    
    When the source channel closes, the mult thread exits and will close
    all taps that were registered with close? = true.
@@ -253,7 +278,8 @@ Options:
 (def untap!
   "Removes a tap channel from a multiplexer.
    
-   The tap channel will no longer receive values from the multiplexer.
+   The tap channel will no longer receive values from the multiplexer. A
+   multiplexer blocked putting to it is released.
    
    Parameters:
      - mult: the multiplexer
@@ -290,14 +316,20 @@ Options:
    
    Reads from source channel and routes values to subscribers
    based on topic-fn. Each topic gets its own internal multiplexer.
+   Values whose topic is nil are skipped.
    
+   Topics are not isolated: a slow topic stalls publishing to all of them.
+   A topic whose subscribers were all closed is removed on the next publish
+   to it.
+
    Parameters:
      - source-ch: channel to read from
      - topic-fn: function to extract topic from value
      - opts: optional map with :buf-fn and :ex-handler keys
    
 Options:
-      - :buf-fn - function (topic -> capacity), nil for unbuffered (default)
+      - :buf-fn - function (topic -> capacity or new buffer), nil for
+                    unbuffered (default)
       - :ex-handler - function called on dispatch-loop errors
                      (default: delegate to thread's uncaught exception handler)
 
@@ -381,14 +413,16 @@ Options:
    order relative to inputs.
    
    Parameters:
-     - n: parallelism level (number of concurrent operations)
+     - n: maximum transducer applications in flight (below 2 means one)
      - to: output channel
      - xf: transducer to apply
      - from: input channel
      - opts: optional map with:
        - :close? - close 'to' when 'from' closes (default true)
-       - :executor - :cpu (work-stealing) or :io (virtual threads)
-       - :ex-handler - function to handle exceptions
+       - :executor - :cpu (work-stealing, default), :io (virtual threads) or
+                     an ExecutorService that runs every task it accepts
+       - :ex-handler - function called on failures. An input whose transducer
+                       throws is dropped and processing continues
    
 Returns:
       the output channel (`to`), launches background processing

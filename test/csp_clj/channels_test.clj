@@ -1,7 +1,8 @@
 (ns csp-clj.channels-test
   (:require
    [clojure.test :refer [deftest is testing]]
-   [csp-clj.channels :as channels])
+   [csp-clj.channels :as channels]
+   [csp-clj.channels.waiters :as waiters])
   (:import
    [java.util.concurrent CountDownLatch TimeUnit]))
 
@@ -623,3 +624,84 @@
         (is (= 0 (.size ^java.util.ArrayDeque (:takes ch2)))
             "===> ch2 waiter cleaned up after interrupt")))))
 
+(deftest ^:unit select!-partner-retention-tests
+
+  (testing "select! never discards a waiter that is still pending"
+
+    (testing "=> same channel with take and put keeps both sides registered"
+
+      (dotimes [i 40]
+        (let [ch (channels/create)
+              sel (future (channels/select! [[ch :take] [ch :put :v]]))]
+
+          ;; wait for select! to register both sides
+          (loop [tries 1000]
+            (when (and (pos? tries)
+                       (or (zero? (.size ^java.util.ArrayDeque (:takes ch)))
+                           (zero? (.size ^java.util.ArrayDeque (:puts ch)))))
+              (Thread/sleep 1)
+              (recur (dec tries))))
+          (is (= 1 (.size ^java.util.ArrayDeque (:takes ch))))
+          (is (= 1 (.size ^java.util.ArrayDeque (:puts ch))))
+
+          (if (even? i)
+            (do (is (true? (channels/put! ch :x 500)))
+                (is (= [ch :take :x] (deref sel 500 :hung))))
+            (do (is (= :v (channels/take! ch 500)))
+                (is (= [ch :put true] (deref sel 500 :hung)))))
+
+          (channels/close! ch))))
+
+    (testing "=> a putter survives when the select! completes elsewhere mid-match"
+
+      (let [a (channels/create)
+            b (channels/create)
+            q (java.util.ArrayDeque.)
+            alts (waiters/->AltsTakeWaiter (waiters/new-commit) b)
+            putter (waiters/->PutWaiter @(future (waiters/new-commit)) :from-b)]
+
+        (.add q putter)
+        (waiters/try-commit! (assoc alts :channel a) :from-a)
+
+        (is (nil? (waiters/match-putter! q alts)))
+        (is (= [putter] (vec q)))))
+
+    (testing "=> a taker survives when the select! completes elsewhere mid-match"
+
+      (let [q (java.util.ArrayDeque.)
+            alts (waiters/->AltsPutWaiter (waiters/new-commit) (channels/create) :v)
+            taker (waiters/->TakeWaiter @(future (waiters/new-commit)))]
+
+        (.add q taker)
+        (waiters/try-commit! alts true)
+
+        (is (nil? (waiters/match-taker! q alts)))
+        (is (= [taker] (vec q)))))
+
+    (testing "=> values are not lost when two putters race a select!"
+
+      (let [lost (atom 0)]
+        (dotimes [_ 5000]
+          (let [a (channels/create)
+                b (channels/create)
+                sel (future (channels/select! [[a :take] [b :take]]))
+                pa (future (channels/put! a :a 1000))
+                pb (future (channels/put! b :b 1000))
+                [ch] @sel
+                other (if (identical? ch a) b a)]
+            (when (= :timeout (channels/take! other 1000))
+              (swap! lost inc))
+            @pa
+            @pb))
+        (is (zero? @lost))))))
+
+(deftest ^:unit parked-signal-value-tests
+
+  (testing "values that look like internal signals reach a parked taker"
+
+    (doseq [ch [(channels/create) (channels/create 1)]
+            value [:interrupted :timeout]]
+      (let [t (future (channels/take! ch 1000))]
+        (Thread/sleep 20)
+        (is (true? (channels/put! ch value)))
+        (is (= value (deref t 1000 :hung)))))))

@@ -28,6 +28,8 @@ deps.edn:
 {:deps {org.clojars.fgasperino/csp-clj {:mvn/version "0.1.0"}}}
 ```
 
+> **Note:** this README follows the development branch. Some features, such as `dropping-buffer` and `sliding-buffer`, are not in 0.1.0. See `[Unreleased]` in the [changelog](CHANGELOG.md).
+
 ## Requirements
 
 - JDK 24 or later (for virtual thread support)
@@ -133,6 +135,25 @@ Buffered channels are useful when:
 - Limited memory overhead is acceptable
 - You need to decouple producer from consumer timing
 
+### Dropping and Sliding Buffers
+
+A buffered channel normally blocks `put!` when full. Two buffers discard values instead, so `put!` never blocks and returns `true` while the channel is open:
+
+```clojure
+;; DROPPING: when full, new values are discarded (keeps the oldest)
+(def dropping-ch (csp/channel (csp/dropping-buffer 2)))
+
+;; SLIDING: when full, the oldest value is discarded (keeps the newest)
+(def sliding-ch (csp/channel (csp/sliding-buffer 2)))
+
+(doseq [ch [dropping-ch sliding-ch]
+        i (range 5)]
+  (csp/put! ch i))
+
+[(csp/take! dropping-ch) (csp/take! dropping-ch)] ; => [0 1]
+[(csp/take! sliding-ch) (csp/take! sliding-ch)]   ; => [3 4]
+```
+
 ### Timeouts
 
 Both `put!` and `take!` support optional timeouts. When a timeout is specified, the operation returns `:timeout` instead of blocking indefinitely.
@@ -221,20 +242,56 @@ Channels can be closed to signal completion. Closing a channel:
 (println (csp/close! ch))  ; => nil (succeeds, no-op)
 ```
 
+### Loading a Collection with into-chan!
+
+`into-chan!` puts the items of a collection onto a channel from a background virtual thread and returns the channel immediately:
+
+```clojure
+;; Creates a buffered channel sized to the collection, then closes it
+(def numbers (csp/into-chan! [1 2 3]))
+[(csp/take! numbers) (csp/take! numbers) (csp/take! numbers) (csp/take! numbers)]
+;; => [1 2 3 nil]
+
+;; Uses an existing channel; pass false to leave it open
+(def ch (csp/channel 10))
+(csp/into-chan! ch [:a :b] false)
+```
+
+### Explicit Buffers
+
+`channel` accepts a capacity or a buffer. `(csp/channel 10)` is shorthand for a fixed buffer:
+
+```clojure
+(def ch (csp/channel (csp/fixed-buffer 10)))
+```
+
+See [Dropping and Sliding Buffers](#dropping-and-sliding-buffers) for buffers that never block `put!`. A buffer holds channel state, so create a new one for each channel.
+
+### Thread Interruption
+
+If a thread is interrupted while blocked, its interrupt flag stays set and the operation returns:
+
+| Operation | Result |
+|-----------|--------|
+| `put!`    | `false` |
+| `take!`   | `nil` |
+| `select!` | `[nil :other :interrupted]` |
+
+The channel is not closed.
+
 ### Complete Example: Multiple Producers, Single Consumer
 
-This example shows two producers sending work to one consumer in round-robin fashion. The unbuffered channel ensures producers coordinate with the consumer.
+This example shows two producers sending work to one consumer. The unbuffered channel ensures producers coordinate with the consumer. The order in which the two producers are served is not guaranteed.
 
 ```clojure
 ;; MULTIPLE PRODUCERS, SINGLE CONSUMER
-;; Demonstrates round-robin work distribution with rendezvous semantics
+;; Demonstrates fan-in with rendezvous semantics
 
 (def work-ch (csp/channel))      ; Unbuffered - synchronous handoff
 (def done-ch (csp/channel 10))   ; Buffered - collect results
 (def counter (atom 0))           ; Track processed items
 
 ;; CONSUMER: processes work from both producers
-;; Uses round-robin selection based on work item number
 (future
   (println "[Consumer] Starting...")
   (loop []
@@ -296,112 +353,48 @@ This example shows two producers sending work to one consumer in round-robin fas
     (println result)
     (recur)))
 
-;; Verify round-robin processing
+;; Verify everything was processed
 (println "\nTotal items processed:" @counter)
 (println "Expected: 10 (5 from each producer)")
 ```
 
 ### Complete Example: Single Producer, Multiple Consumers
 
-This example shows one producer distributing work to two consumers in round-robin fashion using a buffered channel.
+This example shows one producer distributing work to two consumers over a shared buffered channel. Each value goes to exactly one consumer, and whichever is free takes the next one.
 
 ```clojure
 ;; SINGLE PRODUCER, MULTIPLE CONSUMERS
-;; Demonstrates round-robin work distribution to workers
-;; Uses buffered channel to decouple producer from consumers
+;; Workers share one channel; each value is delivered to exactly one of them
 
 (def work-ch (csp/channel 6))    ; Buffer holds 6 items, decouples producer
 (def result-ch (csp/channel 10)) ; Collect results
-(def active-workers (atom 2))    ; Track active worker count
 
-;; CONSUMER 1: Worker that processes tasks
-;; Round-robin: handles tasks where index mod 2 = 0 (0, 2, 4, 6, 8)
-(future
-  (println "[Worker-1] Starting...")
-  (loop [task-num 0]  ; Track which task number this is
-    ;; take! blocks until:
-    ;; - Work available in buffer, OR
-    ;; - Channel closed (returns nil)
-    (when-let [work (csp/take! work-ch)]
-      (if (even? task-num)
-        (do
-          (println "[Worker-1] Processing" work)
-          ;; Simulate work
-          (Thread/sleep 100)
-          ;; Send result
-          (csp/put! result-ch (str "[Worker-1] completed " work))
-          (println "[Worker-1] Finished" work))
-        ;; Not our task - we still took it from channel to advance the queue
-        ;; In a real system, use a different distribution
-        (println "[Worker-1] Skipped" work "(odd index, not mine)"))
-      ;; Continue to next task
-      (recur (inc task-num))))
-  ;; Channel closed, no more work
-  (println "[Worker-1] No more work, shutting down")
-  ;; Signal this worker is done
-  (swap! active-workers dec))
+(defn start-worker [worker-name work-ms]
+  (future
+    ;; take! returns nil once the channel is closed and drained
+    (loop []
+      (when-let [work (csp/take! work-ch)]
+        (Thread/sleep work-ms) ; simulate work
+        (csp/put! result-ch (str worker-name " completed " work))
+        (recur)))))
 
-;; CONSUMER 2: Worker that processes tasks
-;; Round-robin: handles tasks where index mod 2 = 1 (1, 3, 5, 7, 9)
-(future
-  (println "[Worker-2] Starting...")
-  (loop [task-num 0]  ; Track which task number this is
-    (when-let [work (csp/take! work-ch)]
-      ;; Round-robin: only process odd-indexed tasks
-      (if (odd? task-num)
-        (do
-          (println "[Worker-2] Processing" work)
-          ;; Simulate work (slightly different timing than worker 1)
-          (Thread/sleep 120)
-          ;; Send result
-          (csp/put! result-ch (str "[Worker-2] completed " work))
-          (println "[Worker-2] Finished" work))
-        ;; Not our task
-        (println "[Worker-2] Skipped" work "(even index, not mine)"))
-      ;; Continue to next task
-      (recur (inc task-num))))
-  ;; Channel closed, no more work
-  (println "[Worker-2] No more work, shutting down")
-  ;; Signal this worker is done
-  (swap! active-workers dec))
+(def workers [(start-worker "[Worker-1]" 100)
+              (start-worker "[Worker-2]" 120)])
 
-;; PRODUCER: generates work items
-;; Fills buffer, then blocks until consumers create space
-(future
-  (println "[Producer] Starting...")
-  (doseq [i (range 10)]
-    ;; Create task
-    (let [task (str "Task-" i)]
-      ;; put! blocks only if buffer is full
-      ;; Buffer size of 6 means first 6 puts are non-blocking
-      ;; 7th+ put blocks until a consumer takes an item
-      (csp/put! work-ch task)
-      (println "[Producer] Sent" task 
-               (if (< i 6) "(buffered)" "(blocked, waited for space)"))))
-  ;; Signal completion by closing work channel
-  ;; Consumers will finish processing buffered items, then exit
-  (println "[Producer] Finished sending all tasks")
-  (csp/close! work-ch))
+;; PRODUCER: blocks whenever the buffer is full
+(doseq [i (range 10)]
+  (csp/put! work-ch (str "Task-" i)))
 
-;; Wait for all work to be processed
-(println "\n[Main] Waiting for workers to finish...")
-(while (pos? @active-workers)
-  (Thread/sleep 100))
-
-;; Close result channel to signal no more results
+;; No more work; workers finish what is buffered, then exit
+(csp/close! work-ch)
+(run! deref workers)
 (csp/close! result-ch)
 
-;; Collect and display all results
-(println "\n=== Results ===")
-(loop [results []]
-  (if-let [result (csp/take! result-ch 1000)]
-    (do
-      (println result)
-      (recur (conj results result)))
-    ;; No more results
-    (do
-       (println "\nTotal results:" (count results))
-      (println "Expected: 10 (5 from each worker)"))))
+(loop [total 0]
+  (if-let [result (csp/take! result-ch)]
+    (do (println result)
+        (recur (inc total)))
+    (println "Total results:" total))) ; => 10
 ```
 
 ### Multiplexer (Broadcast/Fan-Out)
@@ -435,9 +428,11 @@ Unlike core.async mult/tap, csp-clj dispatches each value to taps **sequentially
 
 #### Backpressure Behavior
 
-The multiplexer applies **backpressure** by waiting for ALL taps to accept each value before taking the next from the source. This is implemented using a Phaser synchronization mechanism.
+The multiplexer applies **backpressure** by waiting for ALL taps to accept each value before taking the next from the source. The dispatcher thread puts to each tap in turn.
 
 **Key implication**: The slowest tap controls the overall throughput. If one tap blocks (e.g., full buffer or slow consumer), the entire multiplexer blocks, which in turn applies backpressure to the source channel.
+
+Removing a blocking tap with `untap!` or `untap-all!` releases the multiplexer. The value waiting on that tap is not delivered to it.
 
 This design prioritizes reliability over speed - no messages are dropped, but slow consumers can throttle the system.
 
@@ -448,8 +443,11 @@ This design prioritizes reliability over speed - no messages are dropped, but sl
 - `:ex-handler` - Function called when the dispatch loop encounters an error (Exception or Error). Default delegates to the thread's uncaught exception handler. The handler is invoked before resource cleanup; after it returns, all taps registered with `close? = true` are closed and the source channel is closed.
 
 ```clojure
-(def m (csp/multiplex source-ch
-                     {:ex-handler (fn [e] (log/error e))}))
+(def events (csp/channel 10))
+
+(def logged-mult
+  (csp/multiplex events
+                 {:ex-handler (fn [e] (println "multiplexer failed:" (ex-message e)))}))
 ```
 
 #### Complete Example: Log Replication with Backpressure
@@ -459,136 +457,46 @@ This example demonstrates a log replication system with three consumers:
 - **Metrics Collector**: Fast consumer (updates counters)
 - **Alerting System**: Slow consumer (simulates network latency)
 
-The example shows how the slow alerting system throttles the entire pipeline, and how removing it allows the system to speed up dramatically.
+The example runs the same workload with and without the alerting system, to show how one slow tap throttles all of them.
 
 ```clojure
-;; LOG REPLICATION WITH BACKPRESSURE DEMONSTRATION
-;; Shows how slowest consumer controls overall throughput
+;; LOG REPLICATION WITH BACKPRESSURE
+;; The slowest tap controls overall throughput
 
-;; SOURCE: Log entries produced here
-(def log-source (csp/channel 10))
+(defn consume
+  "Counts the values on ch, spending delay-ms on each."
+  [ch delay-ms]
+  (future
+    (loop [n 0]
+      (if (csp/take! ch)
+        (do (Thread/sleep delay-ms)
+            (recur (inc n)))
+        n))))
 
-;; MULTIPLEXER: Broadcasts to all taps
-(def log-mult (csp/multiplex log-source))
+(defn replicate-logs [with-alerting?]
+  (let [source      (csp/channel)
+        log-mult    (csp/multiplex source)
+        file-tap    (csp/channel 10)
+        metrics-tap (csp/channel 10)
+        alert-tap   (csp/channel 1) ; small buffer makes backpressure visible
+        consumers   (cond-> [(consume file-tap 0)
+                             (consume metrics-tap 0)]
+                      with-alerting? (conj (consume alert-tap 100)))
+        start       (System/currentTimeMillis)]
+    (csp/tap! log-mult file-tap)
+    (csp/tap! log-mult metrics-tap)
+    (when with-alerting?
+      (csp/tap! log-mult alert-tap))
 
-;; TAP 1: File writer - fast consumer
-(def file-tap (csp/channel 10))
+    (doseq [i (range 20)]
+      (csp/put! source (str "Log-" i)))
+    (csp/close! source) ; closes the taps once everything is delivered
 
-;; TAP 2: Metrics collector - fast consumer  
-(def metrics-tap (csp/channel 10))
+    (println "Received per consumer:" (mapv deref consumers)
+             "in" (- (System/currentTimeMillis) start) "ms")))
 
-;; TAP 3: Alerting system - SLOW consumer (100ms delay per log)
-;; Small buffer to make backpressure visible
-(def alert-tap (csp/channel 1))
-
-;; Register all taps with the multiplexer
-(csp/tap! log-mult file-tap)
-(csp/tap! log-mult metrics-tap)
-(csp/tap! log-mult alert-tap)
-
-;; PRODUCER: Generates 10 log messages
-(future
-  (println "[Producer] Starting log generation...")
-  (let [start-time (System/currentTimeMillis)]
-    (doseq [i (range 10)]
-      (csp/put! log-source (str "Log-" i))
-      (println "[Producer] Sent Log-" i))
-    (csp/close! log-source)
-    (let [duration (- (System/currentTimeMillis) start-time)]
-      (println "[Producer] Finished. Total time:" duration "ms"))))
-
-;; FILE WRITER: Fast consumer (no delay)
-(future
-  (println "[File] Started")
-  (loop [count 0]
-    (when-let [log (csp/take! file-tap)]
-      (println "[File] Writing:" log)
-      (recur (inc count))))
-  (println "[File] Done"))
-
-;; METRICS: Fast consumer (no delay)
-(future
-  (println "[Metrics] Started")
-  (loop [count 0]
-    (when-let [log (csp/take! metrics-tap)]
-      (when (= 0 (mod count 3))
-        (println "[Metrics] Processed" count "logs"))
-      (recur (inc count))))
-  (println "[Metrics] Done"))
-
-;; ALERTING: SLOW consumer (100ms delay per log)
-;; This will cause backpressure on the entire system
-(future
-  (println "[Alert] Started (SLOW - 100ms per log)")
-  (loop []
-    (when-let [log (csp/take! alert-tap)]
-      (println "[Alert] Checking:" log)
-      ;; Simulate slow network API call
-      (Thread/sleep 100)
-      (recur)))
-  (println "[Alert] Done"))
-
-;; Wait for Phase 1 to complete
-;; With all 3 taps active and alert taking 100ms per log,
-;; processing 10 logs takes ~10 seconds
-(println "\n=== Phase 1: All taps active (slow consumer present) ===")
-(Thread/sleep 11000)  ; Wait for completion
-
-(println "\nPhase 1 complete. Time: ~10 seconds (limited by slow Alert tap)")
-
-;; === TRANSITION: Remove the slow consumer ===
-(println "\n=== Transition: Removing slow Alert consumer ===")
-(csp/untap! log-mult alert-tap)
-(csp/close! alert-tap)
-(println "Alert tap removed. System should speed up.")
-
-;; === PHASE 2: Only fast taps remaining ===
-(println "\n=== Phase 2: Only fast taps remaining ===")
-
-;; Create new source and multiplexer for Phase 2
-(def log-source-2 (csp/channel 10))
-(def log-mult-2 (csp/multiplex log-source-2))
-
-;; Re-register only the fast taps
-(csp/tap! log-mult-2 file-tap)
-(csp/tap! log-mult-2 metrics-tap)
-
-;; Producer generates 10 more logs
-(future
-  (println "[Producer Phase 2] Starting...")
-  (let [start-time (System/currentTimeMillis)]
-    (doseq [i (range 10 20)]
-      (csp/put! log-source-2 (str "Log-" i))
-      (println "[Producer Phase 2] Sent Log-" i))
-    (csp/close! log-source-2)
-    (let [duration (- (System/currentTimeMillis) start-time)]
-      (println "[Producer Phase 2] Finished. Total time:" duration "ms"))))
-
-;; File writer continues
-(future
-  (loop []
-    (when-let [log (csp/take! file-tap)]
-      (println "[File] Writing:" log)
-      (recur))))
-
-;; Metrics continues
-(future
-  (loop [count 10]  ; Continue count from Phase 1
-    (when-let [log (csp/take! metrics-tap)]
-      (when (= 0 (mod count 3))
-        (println "[Metrics] Processed" count "logs"))
-      (recur (inc count)))))
-
-;; Wait for Phase 2 to complete
-;; With only fast taps, 10 logs should process in ~100ms
-(Thread/sleep 500)
-
-(println "\nPhase 2 complete. Time: ~0.5 seconds (20x faster without slow tap)")
-
-(println "\n=== Summary: Backpressure from slowest consumer ===")
-(println "Phase 1 (3 taps including 100ms delay): ~10 seconds")
-(println "Phase 2 (2 fast taps only): ~0.5 seconds")
-(println "Speed improvement: 20x by removing slow consumer")
+(replicate-logs true)  ; about 2000 ms: paced by the 100 ms alerting tap
+(replicate-logs false) ; a few milliseconds
 ```
 
 #### Dynamic Tap Management
@@ -597,53 +505,36 @@ Taps can be added and removed at runtime. New taps will receive values from the 
 
 ```clojure
 ;; DYNAMIC TAP MANAGEMENT
-;; Add taps mid-stream, remove when done
+;; Taps can be added while values are flowing
 
-(def source (csp/channel 10))
+(def source (csp/channel))
 (def m (csp/multiplex source))
 
-;; Start with one tap
+(defn collect [ch]
+  (future
+    (loop [seen []]
+      (if-let [v (csp/take! ch)]
+        (recur (conj seen v))
+        seen))))
+
 (def tap1 (csp/channel 5))
 (csp/tap! m tap1)
-(println "Tap1 registered")
+(def seen1 (collect tap1))
 
-;; Producer generates values
-(future
-  (doseq [i (range 10)]
-    (csp/put! source i)
-    (println "[Producer] Sent" i)
-    ;; Add second tap after 5th value
-    (when (= i 4)
-      (def tap2 (csp/channel 5))
-      (csp/tap! m tap2)
-      (println "\n=== Tap2 added mid-stream ===\n")))
-  (csp/close! source))
+(doseq [i (range 5)]
+  (csp/put! source i))
 
-;; Consumer 1: Processes all values from start
-(future
-  (println "[Consumer 1] Started")
-  (loop [count 0]
-    (when-let [val (csp/take! tap1)]
-      (println "[Consumer 1] Received" val)
-      (recur (inc count))))
-  (println "[Consumer 1] Done"))
+;; Add a second tap mid-stream
+(def tap2 (csp/channel 5))
+(csp/tap! m tap2)
+(def seen2 (collect tap2))
 
-;; Consumer 2: Starts mid-stream, misses first 5 values
-(future
-  (Thread/sleep 300)  ; Wait for tap2 to be added
-  (println "[Consumer 2] Started (late)")
-  (loop [count 0]
-    (when-let [val (csp/take! tap2)]
-      (println "[Consumer 2] Received" val "(tap added after value 4)")
-      (recur (inc count))))
-  (println "[Consumer 2] Done - Note: missed values 0-4"))
+(doseq [i (range 5 10)]
+  (csp/put! source i))
+(csp/close! source)
 
-;; Let the example run
-(Thread/sleep 1000)
-
-(println "\n=== Key Point ===")
-(println "Tap2 missed values 0-4 because it was added after they were sent.")
-(println "Taps only receive values sent AFTER they are registered.")
+(println "tap1:" @seen1) ; every value, 0 to 9
+(println "tap2:" @seen2) ; 5 to 9, and possibly 4 if it was still being dispatched
 ```
 
 ### select! (Non-deterministic Choice)
@@ -692,6 +583,8 @@ Unlike core.async `alts!`, csp-clj uses `select!` with an explicit return format
 - `[nil :other :timeout]` - timeout elapsed, no operation completed
 - `[nil :other :interrupted]` - thread was interrupted while waiting
 - `[nil :other :shutdown]` - all channels closed
+
+The same channel may appear more than once, including once to take and once to put. A `select!` never completes with itself; another thread has to take or put.
 
 #### Complete Example: Worker Pool Load Balancer
 
@@ -856,7 +749,7 @@ This pattern races an operation against a timeout, useful for enforcing deadline
 
 `pipeline` applies a transducer to values from an input channel in parallel, putting results to an output channel. It maintains output order despite parallelism through an internal ordering mechanism.
 
-Unlike core.async's pipeline which uses a similar approach, csp-clj explicitly documents its two-thread architecture (ingress for taking, egress for putting) and uses virtual threads throughout.
+With `n` of 2 or more, one virtual thread takes from the input (ingress) and another puts to the output (egress). With `n` of 1, a single virtual thread does both and, unless you supply an `ExecutorService`, also runs the transducer.
 
 #### Basic Usage
 
@@ -912,24 +805,26 @@ Unlike core.async's pipeline which uses a similar approach, csp-clj explicitly d
 
 **Parameters**:
 
-- `n`: Number of concurrent operations (parallelism)
+- `n`: Maximum number of transducer applications in flight
 - `to`: Output channel
 - `xf`: Transducer to apply to each value
 - `from`: Input channel
 - `opts`: Optional configuration map
   - `:close?` - Close output channel when input closes (default: true)
-  - `:executor` - `:cpu` (work-stealing) or `:io` (virtual thread per task)
-  - `:ex-handler` - Function called when transducer throws exception
+  - `:executor` - `:cpu` (work-stealing), `:io` (virtual thread per task) or an `ExecutorService`
+  - `:ex-handler` - Function called on failures. An input whose transducer throws is dropped and processing continues
 
 #### Ordering Guarantee
 
 Even with parallelism, output order matches input order. This is achieved by wrapping each computation in a `CompletableFuture` and having the egress thread wait for futures in order.
 
+At most `n` transducer applications are in flight at once. A custom `ExecutorService` must run every task it accepts; if it discards one, the pipeline waits forever.
+
 For example, if input is `[1 2 3]` and processing `1` takes longer than `2`, the egress thread still waits for `1` to complete before emitting `2`'s result. This ensures ordered output regardless of execution time variance.
 
 #### CPU vs I/O Executors
 
-**`:cpu` (default)**: Uses a work-stealing thread pool (ForkJoinPool). Best for CPU-bound work like data transformation, calculation, or filtering.
+**`:cpu` (default)**: Uses a work-stealing thread pool (`Executors/newWorkStealingPool`). Best for CPU-bound work like data transformation, calculation, or filtering.
 
 **`:io`**: Creates a new virtual thread for each task. Best for I/O-bound work like HTTP requests, database queries, or file operations.
 
@@ -954,7 +849,8 @@ This example fetches random numbers from random.org in parallel, filters for eve
 (def errors (csp/channel 10))
 
 ;; Fetch function - extracts [min max] from input vector
-;; Note: Pipeline applies transducer to [v], so input arrives as [[min max]]
+;; Note: Pipeline applies the transducer to the collection [v], so the
+;; function receives each input, here [min max]
 (defn fetch-random-number [[min-val max-val]]
   (let [url (str "https://www.random.org/integers/?num=1&min=" min-val 
                  "&max=" max-val "&col=1&base=10&format=plain&rnd=new")
@@ -1015,7 +911,7 @@ This example fetches random numbers from random.org in parallel, filters for eve
 (println "Pipeline fetched random numbers from random.org in parallel")
 (println "Even numbers were filtered and passed to results channel")
 (println "Errors were captured separately without blocking success path")
-(println "Note: Input format is [min max], transducer receives [[min max]]")
+(println "Note: Input format is [min max]")
 ```
 
 #### Complete Example: CPU Pipeline
@@ -1117,8 +1013,8 @@ Pub/Sub (publish/subscribe) routes values from a source channel to different sub
 
 **API Overview:**
 
-- `(pub! source-ch topic-fn)` - Create publisher with topic function
-- `(pub! source-ch topic-fn opts)` - With options: `:buf-fn` (per-topic buffer), `:ex-handler` (error callback)
+- `(pub! source-ch topic-fn)` - Create publisher with topic function. Values whose topic is `nil` are skipped
+- `(pub! source-ch topic-fn opts)` - With options: `:buf-fn` (topic -> capacity or new buffer), `:ex-handler` (error callback)
 - `(sub! pub topic ch)` - Subscribe channel to topic
 - `(sub! pub topic ch close?)` - Subscribe with auto-close option
 - `(unsub! pub topic ch)` - Unsubscribe channel from topic
@@ -1130,11 +1026,14 @@ Pub/Sub (publish/subscribe) routes values from a source channel to different sub
 Topics are created **on-demand** when the first subscriber registers. Before any subscriptions, no internal resources are allocated for that topic.
 
 ```clojure
-(def p (csp/pub! source :type))
+(def orders (csp/channel))
+(def p (csp/pub! orders :type))
+(def order-ch (csp/channel 10))
+(def billing-ch (csp/channel 10))
 
 ;; At this point, no topics exist internally
 
-(csp/sub! p :orders order-ch)  ; :orders topic created now
+(csp/sub! p :orders order-ch)    ; :orders topic created now
 (csp/sub! p :billing billing-ch) ; :billing topic created now
 
 ;; Topics auto-cleanup when last subscriber unsubscribes
@@ -1142,6 +1041,23 @@ Topics are created **on-demand** when the first subscriber registers. Before any
 ```
 
 This lazy creation prevents memory leaks and reduces resource usage for unused topics.
+
+A subscriber that is closed without `unsub!` is noticed on the next publish to its topic, and the topic is removed if it was the last one. A topic that is never published to again stays until `unsub!` or `unsub-all!`.
+
+#### Slow Topics
+
+Topics are **not isolated** from each other. A single dispatcher routes every value, so a topic whose subscribers are slow stalls publishing to all topics once its buffer is full. For topics that may lag and can tolerate loss, return a dropping or sliding buffer from `:buf-fn`:
+
+```clojure
+(def events (csp/channel))
+
+(def event-pub
+  (csp/pub! events :type
+            {:buf-fn (fn [topic]
+                       (if (= topic :metrics)
+                         (csp/sliding-buffer 100)
+                         10))}))
+```
 
 #### Complete Example: Event Router with Dynamic Subscriptions
 
@@ -1267,7 +1183,7 @@ This example shows how to use `buf-fn` to give different topics different buffer
                                   (case topic
                                     :high 100      ; Large buffer for critical events
                                     :normal 10     ; Standard buffer
-                                    :low 1         ; Minimal buffer (drop if backed up)
+                                    :low (csp/sliding-buffer 1) ; Keep only the latest
                                     5))}))         ; Default
 
 ;; Subscribe to different priority levels
@@ -1300,9 +1216,9 @@ This example shows how to use `buf-fn` to give different topics different buffer
       (recur)))
   (println "[NormalPriority] Done"))
 
-;; LOW-PRIORITY HANDLER: Can drop events if backed up
+;; LOW-PRIORITY HANDLER: Older events are discarded if it falls behind
 (future
-  (println "[LowPriority] Started (buffer: 1)")
+  (println "[LowPriority] Started (sliding buffer: 1)")
   (loop [dropped 0]
     (when-let [event (csp/take! low-ch)]
       ;; Check if this was a buffered event or just-received
@@ -1322,7 +1238,7 @@ This example shows how to use `buf-fn` to give different topics different buffer
   (dotimes [i 50]
     (csp/put! event-source {:priority :normal :msg (str "Normal-" i)}))
   
-  ;; Send 50 low priority (most will be dropped due to buffer size 1)
+  ;; Send 50 low priority (never blocks; some may be discarded)
   (dotimes [i 50]
     (csp/put! event-source {:priority :low :msg (str "Log-" i)}))
   
@@ -1335,6 +1251,16 @@ This example shows how to use `buf-fn` to give different topics different buffer
 (println "\n=== Buffer Strategy Results ===")
 (println "HIGH (buffer 100): All 50 events buffered, processed completely")
 (println "NORMAL (buffer 10): 10 events buffered, rest applied backpressure")
-(println "LOW (buffer 1): Only latest event kept, old events dropped")
+(println "LOW (sliding buffer 1): Never blocks, older events may be discarded")
 (println "\nUse buf-fn to prevent critical event loss while allowing non-critical dropping")
+```
+
+## Running the Tests
+
+```bash
+# Functional tests
+clojure -M:test:test-runner
+
+# Performance benchmarks (slow; run on an otherwise idle machine)
+clojure -M:test:test-performance
 ```

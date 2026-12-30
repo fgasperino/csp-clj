@@ -13,7 +13,7 @@
 ;;
 ;; This namespace provides the building blocks for blocking channel operations
 ;; on virtual threads. It implements the two-phase commit pattern used by
-;; BufferedChannel and UnbufferedChannel.
+;; csp-clj.channels.queued.
 ;;
 ;; EXAMPLE: Standard put!/take! operation
 ;;
@@ -45,6 +45,9 @@
 ;;
 ;; ^Object EOF - Returned to takes when channel closed (nil to caller)
 ;; ^Object PUT_FAIL - Returned to puts when channel closed (false to caller)
+;; ^Object TIMEOUT / ^Object INTERRUPTED - Commit states for abandoned waits.
+;;   Sentinels, so that user values such as :timeout or :interrupted are never
+;;   mistaken for them. Callers translate them to the public return values.
 ;; nil Commit state - Means "pending" (operation not yet complete)
 ;;
 ;; THREAD SAFETY MODEL
@@ -73,13 +76,17 @@
 ;;
 ;; See LockSupport javadoc for details on virtual thread scheduling.
 ;;
-;; See also: csp-clj.channels.buffered, csp-clj.channels.unbuffered
+;; See also: csp-clj.channels.queued
 
 ;; Sentinel object indicating end-of-file (channel closed, take returns nil)
 (def ^Object EOF (Object.))
 
 ;; Sentinel object indicating put failed (channel closed, put returns false)
 (def ^Object PUT_FAIL (Object.))
+
+;; Sentinel commit states for a wait abandoned by timeout or thread interrupt
+(def ^Object TIMEOUT (Object.))
+(def ^Object INTERRUPTED (Object.))
 
 ;; Commit protocol - each Commit is its own monitor for thread-safe state transitions
 (defprotocol ICommitState
@@ -248,38 +255,77 @@
               ;; One or both already completed (race condition)
               false)))))))
 
+;; MATCHING A PARTNER FOR AN ALTS WAITER
+;;
+;; try-match! fails when EITHER side cannot be committed, so a failed match does
+;; not mean the polled partner is dead. A partner may only be discarded once its
+;; own commit has completed:
+;;
+;; - partner completed: discard it and keep looking
+;; - our commit completed (another channel won the select!): put the partner
+;;   back at the head of the queue and stop
+;; - both pending: the partner belongs to the same select! (same channel given
+;;   twice). Set it aside, keep looking, then restore it.
+
+(defn- restore!
+  "Returns set-aside waiters to the head of q in their original order."
+  [^java.util.ArrayDeque q ^java.util.ArrayDeque skipped]
+  (when skipped
+    (loop []
+      (when-let [w (.pollLast skipped)]
+        (.addFirst q w)
+        (recur)))))
+
+(defn- pending?
+  [waiter]
+  (nil? (get-state (get-commit waiter))))
+
 (defn match-putter!
   "Poll puts until a live putter is matched against the AltsTakeWaiter, and
-   return that putter. Already-completed putters are discarded. Returns nil if
-   the queue is drained.
+   return that putter. Already-completed putters are discarded; live putters
+   that cannot be matched stay queued. Returns nil if nothing matched.
 
    The caller must hold the channel lock."
-  [^java.util.Queue puts waiter]
-  (loop []
-    (when-let [p (.poll puts)]
-      (if (try-match! waiter p (get-value p))
-        p
-        (recur)))))
+  [^java.util.ArrayDeque puts waiter]
+  (loop [skipped nil]
+    (if-let [p (.poll puts)]
+      (cond
+        (try-match! waiter p (get-value p)) (do (restore! puts skipped) p)
+        (not (pending? p)) (recur skipped)
+        (not (pending? waiter)) (do (.addFirst puts p)
+                                    (restore! puts skipped)
+                                    nil)
+        :else (let [^java.util.ArrayDeque skipped (or skipped (java.util.ArrayDeque.))]
+                (.add skipped p)
+                (recur skipped)))
+      (restore! puts skipped))))
 
 (defn match-taker!
   "Poll takes until a live taker is matched against the AltsPutWaiter, and
-   return that taker. Already-completed takers are discarded. Returns nil if
-   the queue is drained.
+   return that taker. Already-completed takers are discarded; live takers
+   that cannot be matched stay queued. Returns nil if nothing matched.
 
    The caller must hold the channel lock."
-  [^java.util.Queue takes waiter]
-  (loop []
-    (when-let [t (.poll takes)]
-      (if (try-match! t waiter (get-value waiter))
-        t
-        (recur)))))
+  [^java.util.ArrayDeque takes waiter]
+  (loop [skipped nil]
+    (if-let [t (.poll takes)]
+      (cond
+        (try-match! t waiter (get-value waiter)) (do (restore! takes skipped) t)
+        (not (pending? t)) (recur skipped)
+        (not (pending? waiter)) (do (.addFirst takes t)
+                                    (restore! takes skipped)
+                                    nil)
+        :else (let [^java.util.ArrayDeque skipped (or skipped (java.util.ArrayDeque.))]
+                (.add skipped t)
+                (recur skipped)))
+      (restore! takes skipped))))
 
 (defn park-and-wait
   "Parks the current virtual thread until the commit state is no longer nil.
 
    Handles timeouts and Thread/interrupts correctly.
    If a timeout occurs or the thread is interrupted, attempts to lock the
-   commit and set the state to :timeout or :interrupted respectively.
+   commit and set the state to TIMEOUT or INTERRUPTED respectively.
 
    Returns the final state of the commit."
   [^Commit commit timeout-ms]
@@ -301,13 +347,13 @@
                 (.interrupt (Thread/currentThread))
                 (locking commit
                   (if (nil? (get-state commit))
-                    (do (set-state! commit :interrupted) :interrupted)
+                    (do (set-state! commit INTERRUPTED) INTERRUPTED)
                     (get-state commit))))
               (let [remaining (- deadline (System/nanoTime))]
                 (if (<= remaining 0)
                   (locking commit
                     (if (nil? (get-state commit))
-                      (do (set-state! commit :timeout) :timeout)
+                      (do (set-state! commit TIMEOUT) TIMEOUT)
                       (get-state commit)))
                   (do
                     (LockSupport/parkNanos remaining)
@@ -325,7 +371,7 @@
               (.interrupt (Thread/currentThread)) ;; ALWAYS re-assert the flag
               (locking commit
                 (if (nil? (get-state commit))
-                  (do (set-state! commit :interrupted) :interrupted)
+                  (do (set-state! commit INTERRUPTED) INTERRUPTED)
                   (get-state commit))))
             ;; Park indefinitely until unparked by try-commit!/try-match!
             ;; LockSupport/park is virtual-thread-aware (unlike Thread/sleep)

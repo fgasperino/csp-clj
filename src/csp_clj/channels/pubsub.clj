@@ -68,6 +68,16 @@
 ;;
 ;; This prevents memory leaks from abandoned topics.
 ;;
+;; A topic whose subscribers were closed without unsub! is removed once the
+;; multiplexer drops them, which happens on the next publish to that topic. A
+;; topic that is never published to again stays until unsub! or unsub-all!.
+;;
+;; TOPIC ISOLATION
+;;
+;; Topics are NOT isolated from each other: one dispatcher routes every value,
+;; so a topic whose subscribers are slow stalls publishing to all topics. Use
+;; :buf-fn with a dropping or sliding buffer for topics that may lag.
+;;
 ;; CONCURRENTHASHMAP COMPUTE PATTERN
 ;;
 ;; Thread-safe topic operations use ConcurrentHashMap.compute():
@@ -110,10 +120,28 @@
 ;; source - Source channel to read from
 ;; topic-fn - Function (value -> topic) to extract routing key
 ;; topic-mults - ConcurrentHashMap<topic, Multiplexer>
-;; buf-fn - Optional function (topic -> capacity) for per-topic buffering
+;; buf-fn - Optional function (topic -> capacity or buffer) for per-topic buffering
 ;; closed - AtomicBoolean, true when source closed or error
 ;;
 ;; See also: csp-clj.channels.multiplexer, csp-clj.protocols.publisher
+(defn- remove-if-unused
+  "compute step for a topic: closes and removes a mult that has no taps."
+  [mult]
+  (if (multiplexer-protocol/no-taps? mult)
+    (do (channel-protocol/close! (multiplexer-protocol/source-channel mult))
+        nil) ; Return nil to remove from map
+    mult))
+
+(defn- prune-topic!
+  "Removes topic if mult is still the one mapped to it and has no taps left."
+  [^ConcurrentHashMap topic-mults topic mult]
+  (.compute topic-mults topic
+            (reify BiFunction
+              (apply [_ _ current]
+                (if (identical? current mult)
+                  (remove-if-unused current)
+                  current)))))
+
 (defrecord Publisher [source topic-fn ^ConcurrentHashMap topic-mults buf-fn ex-handler ^java.util.concurrent.atomic.AtomicBoolean closed]
   publisher-protocol/Publisher
 
@@ -125,7 +153,7 @@
   ;;   - Multiplexer for broadcasting to subscribers
   ;;
   ;; BUFFER FUNCTION:
-  ;; When buf-fn is provided, calls (buf-fn topic) to get buffer capacity.
+  ;; When buf-fn is provided, calls (buf-fn topic) to get a buffer capacity or buffer.
   ;; If buf-fn returns 0, creates capacity-1 buffered channel (floored by fixed/create).
   ;; Negative values have undefined behavior.
   ;;
@@ -156,7 +184,9 @@
                                             (buffered/create (buf-fn topic))
                                             (unbuffered/create)))
                             mult (or existing-mult
-                                     (multiplexer/create internal-ch))]
+                                     (multiplexer/create
+                                      internal-ch
+                                      {:on-tap-dropped #(prune-topic! topic-mults topic %)}))]
                         (try
                           (multiplexer-protocol/tap! mult ch close?)
                           (catch Throwable e
@@ -178,10 +208,7 @@
                           ;; Undo the subscription
                           (multiplexer-protocol/untap! mult ch)
                           ;; Auto-cleanup: remove topic if no subscribers left
-                          (if (.isEmpty ^ConcurrentHashMap (:taps mult))
-                            (do (channel-protocol/close! (:source mult))
-                                nil) ; Return nil to remove from map
-                            mult))))) ; Return mult to keep in map
+                          (remove-if-unused mult)))))
           ;; Close the channel if requested (user wanted auto-close)
           (when close?
             (channel-protocol/close! ch)))))
@@ -206,12 +233,8 @@
                   (when mult
                     ;; Remove subscriber from topic's multiplexer
                     (multiplexer-protocol/untap! mult ch)
-                    ;; Check if topic has any subscribers left
-                    (if (.isEmpty ^ConcurrentHashMap (:taps mult))
-                      ;; Last subscriber removed: cleanup topic
-                      (do (channel-protocol/close! (:source mult))
-                          nil) ; Return nil to remove topic from map
-                      mult))))) ; Return mult to keep topic in map
+                    ;; Last subscriber removed: cleanup topic
+                    (remove-if-unused mult)))))
     nil)
 
   ;; Unsubscribe all channels from all topics (two arities).
@@ -231,10 +254,7 @@
                       (multiplexer-protocol/untap-all! mult)
                       ;; If a concurrent sub! added a tap during cleanup,
                       ;; keep the topic alive.  Otherwise remove it.
-                      (if (.isEmpty ^ConcurrentHashMap (:taps mult))
-                        (do (channel-protocol/close! (:source mult))
-                            nil)
-                        mult))))))
+                      (remove-if-unused mult))))))
     nil)
 
   (unsub-all! [_ topic]
@@ -246,10 +266,7 @@
                     (multiplexer-protocol/untap-all! mult)
                     ;; If a concurrent sub! added a tap during cleanup,
                     ;; keep the topic alive.  Otherwise remove it.
-                    (if (.isEmpty ^ConcurrentHashMap (:taps mult))
-                      (do (channel-protocol/close! (:source mult))
-                          nil)
-                      mult)))))
+                    (remove-if-unused mult)))))
     nil))
 
 (defn- default-ex-handler
@@ -294,7 +311,7 @@
               (.set closed true)
               ;; Close all topic internal channels to signal their multiplexers
               (doseq [mult (.values topic-mults)]
-                (channel-protocol/close! (:source mult))))
+                (channel-protocol/close! (multiplexer-protocol/source-channel mult))))
             ;; Value received - route to appropriate topic
             (let [topic (topic-fn val)]
               ;; Guard against nil topic: ConcurrentHashMap rejects nil keys.
@@ -304,7 +321,7 @@
                 (when-let [mult (.get topic-mults topic)]
                   ;; Route value to topic's internal channel
                   ;; The topic's multiplexer will broadcast to subscribers
-                  (channel-protocol/put! (:source mult) val)))
+                  (channel-protocol/put! (multiplexer-protocol/source-channel mult) val)))
               (recur)))))
       ;; EXCEPTION HANDLING FIX: Changed from Exception to Throwable
       ;; This ensures Error types (OOM, StackOverflow) are handled:
@@ -316,7 +333,7 @@
         (.set closed true)
         ;; Cleanup all topics on any error
         (doseq [mult (.values topic-mults)]
-          (channel-protocol/close! (:source mult)))))))
+          (channel-protocol/close! (multiplexer-protocol/source-channel mult)))))))
 
 (defn create
   "Creates and returns a pub(lisher) for the given source channel.
@@ -346,7 +363,8 @@
    OPTIONS MAP
 
    Options:
-   - :buf-fn - Function (topic -> capacity) for per-topic buffering.
+   - :buf-fn - Function (topic -> capacity or buffer) for per-topic buffering.
+               A returned buffer must be a new instance for each call.
                nil or omitted means unbuffered channels (default).
    - :ex-handler - Function called on dispatch-loop errors.
                    Default: delegate to thread's uncaught exception handler.

@@ -23,13 +23,12 @@
    [csp-clj.protocols.channel :as channel-protocol]
    [csp-clj.protocols.multiplexer :as multiplexer-protocol]
    [csp-clj.protocols.publisher :as publisher-protocol]
-   [csp-clj.protocols.selectable :as selectable-protocol]
    [csp-clj.channels.unbuffered :as unbuffered]
    [csp-clj.channels.buffered :as buffered]
    [csp-clj.channels.multiplexer :as multiplexer]
    [csp-clj.channels.pubsub :as pubsub]
    [csp-clj.channels.pipeline :as pipeline]
-   [csp-clj.channels.waiters :as waiters]))
+   [csp-clj.channels.select :as select]))
 
 (set! *warn-on-reflection* true)
 
@@ -151,6 +150,8 @@
    If the source channel is closed, the mult thread exits and will
    close all taps that were registered with close? = true.
 
+   Removing a tap the mult is blocked on releases it.
+
 Options:
     - :ex-handler - Function to handle dispatch-loop errors
                     (default: delegate to thread's uncaught exception handler)"
@@ -173,12 +174,13 @@ Options:
    ch))
 
 (defn untap!
-  "Removes a tap channel from a mult."
+  "Removes a tap channel from a mult. A mult blocked putting to it is
+   released, and that value is not delivered to it."
   [mult ch]
   (multiplexer-protocol/untap! mult ch))
 
 (defn untap-all!
-  "Removes all tap channels from a mult."
+  "Removes all tap channels from a mult, releasing it if it is blocked on one."
   [mult]
   (multiplexer-protocol/untap-all! mult))
 
@@ -188,10 +190,11 @@ Options:
    the source channel and distributes each value to all channels
    subscribed to the value's topic.
 
-   The topic is determined by calling topic-fn on the value.
+   The topic is determined by calling topic-fn on the value. Values whose
+   topic is nil are skipped. A slow topic stalls publishing to all topics.
 
    Options (opts map):
-   - :buf-fn - Function (topic -> capacity) for per-topic buffering.
+   - :buf-fn - Function (topic -> capacity or new buffer) for per-topic buffering.
                nil or omitted means unbuffered channels (default).
    - :ex-handler - Function called on dispatch-loop errors.
                    Default: delegate to thread's uncaught exception handler."
@@ -261,8 +264,12 @@ Options:
    
    Options:
    - :close? (default true) - Close the to channel when from channel closes
-   - :executor (default :cpu) - :cpu (work stealing) or :io (virtual threads)
-   - :ex-handler - Function to handle exceptions during transduction"
+   - :executor (default :cpu) - :cpu (work stealing), :io (virtual threads) or
+                                an ExecutorService that runs every accepted task
+   - :ex-handler - Function called on failures. An input whose transducer
+                   throws is dropped and processing continues
+
+   At most n transducer applications are in flight; n below 2 means one."
   ([n to xf from]
    (pipeline/pipeline n to xf from))
   ([n to xf from opts]
@@ -288,78 +295,6 @@ Options:
    Returns [nil :other :interrupted] if thread is interrupted.
    Returns [nil :other :shutdown] if ALL channels are closed."
   ([operations]
-   (select! operations nil))
+   (select/select! operations nil))
   ([operations {:keys [timeout]}]
-   (when (empty? operations)
-     (throw (IllegalArgumentException. "select! requires at least one operation")))
-
-   (let [n (count operations)
-         start-idx (if (> n 1) (java.util.concurrent.ThreadLocalRandom/current) 0)
-         start-idx (if (> n 1) (.nextInt ^java.util.concurrent.ThreadLocalRandom start-idx n) 0)]
-
-     ;; Fast path: Try non-blocking operations
-     ;; Keep track of closed channels to handle the :shutdown case
-     (loop [i 0
-            closed-count 0
-            last-closed-res nil]
-       (if (< i n)
-         (let [idx (if (> n 1) (unchecked-remainder-int (unchecked-add-int start-idx i) n) 0)
-               op-def (nth operations idx)
-               ch (first op-def)
-               op (second op-def)
-               value (if (= op :put) (nth op-def 2) nil)
-               res (selectable-protocol/try-nonblock! ch op value)]
-           (cond
-             (= res :csp-clj.channels.waiters/pending)
-             ;; Still blocked on this one
-             (recur (inc i) closed-count last-closed-res)
-
-             (or (and (= op :take) (nil? (nth res 2)))
-                 (and (= op :put) (false? (nth res 2))))
-             ;; Channel is closed.
-             (recur (inc i) (inc closed-count) res)
-
-             :else
-             ;; Fast path succeeded (e.g. got a value or put succeeded)
-             res))
-
-         ;; If we checked all channels and none were ready
-         (if (= closed-count n)
-           [nil :other :shutdown]
-
-           (if (> closed-count 0)
-             ;; If some are closed, return one of the closed results immediately
-             last-closed-res
-
-             ;; Slow path: We must wait
-             (let [commit (waiters/new-commit)
-                   ;; Create the AltsWaiters and enqueue them
-                   waiters (object-array n)]
-
-               ;; Enqueue all waiters in pseudo-random order for fairness
-               (loop [i 0]
-                 (when (< i n)
-                   (let [idx (if (> n 1) (unchecked-remainder-int (unchecked-add-int start-idx i) n) 0)
-                         op-def (nth operations idx)
-                         ch (first op-def)
-                         op (second op-def)
-                         waiter (if (= op :take)
-                                  (waiters/->AltsTakeWaiter commit ch)
-                                  (waiters/->AltsPutWaiter commit ch (nth op-def 2)))]
-                     (aset waiters idx waiter)
-                     (selectable-protocol/wait! ch waiter)
-                     (recur (inc i)))))
-
-               ;; Park and wait
-               (let [final-state (waiters/park-and-wait commit timeout)]
-                 (loop [i 0]
-                   (when (< i n)
-                     (let [op-def (nth operations i)
-                           ch (first op-def)
-                           waiter (aget waiters i)]
-                       (selectable-protocol/cancel-wait! ch waiter)
-                       (recur (inc i)))))
-                 (cond
-                   (= final-state :timeout) [nil :other :timeout]
-                   (= final-state :interrupted) [nil :other :interrupted]
-                   :else final-state))))))))))
+   (select/select! operations timeout)))

@@ -1,4 +1,5 @@
-(ns csp-clj.protocols.selectable)
+(ns csp-clj.protocols.selectable
+  "Protocol for channels that can take part in select!.")
 
 (set! *warn-on-reflection* true)
 

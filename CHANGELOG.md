@@ -2,6 +2,35 @@
 
 ## [Unreleased]
 
+### Added
+
+- `dropping-buffer` and `sliding-buffer`. `:buf-fn` may return one.
+
+### Documentation
+
+- Fixed README examples that lost tasks (worker pool) or delivered nothing in
+  their second phase (log replication).
+
+### Fixed
+
+- `select!` could silently discard a pending `put!` or `take!`, leaving it
+  blocked even after `close!`. This happened when the `select!` was completed by
+  another channel while registering, or listed one channel for both take and put.
+- A blocked `take!` returned `nil` for the value `:interrupted`.
+- `untap!` and `untap-all!` now release a multiplexer blocked on a removed tap.
+- Publisher topics whose subscribers were all closed are now removed on the
+  next publish to the topic.
+
+### Changed
+
+- **Pipeline parallelism.** At most `n` transducer applications are now in
+  flight. Previously `n` of 2 or more allowed `n + 1`.
+- **Pipeline errors.** A throwing `:ex-handler` no longer stops the pipeline,
+  `n=1` reports channel failures to `:ex-handler`, and `n=1` runs the
+  transducer on a supplied `ExecutorService`.
+- Buffered and unbuffered channels share one implementation. The internal
+  `BufferedChannel` and `UnbufferedChannel` types are now `QueuedChannel`.
+
 ## [0.1.0] - 2026-10-12
 
 Performance and correctness pass across channels, the multiplexer, and the
@@ -113,8 +142,8 @@ the pipeline, pub/sub, and the waiter machinery. One breaking change to the
 - `put!` and `take!` return `false`/`nil` instead of `:interrupted` when the
   operation is interrupted (the channel is not closed).
 - Channel implementations return `nil` on `close!`.
-- `pub` throws when its topic function returns `nil` instead of silently
-  dropping the value.
+- Correction: this entry previously said `pub` throws when its topic function
+  returns `nil`. Such values are skipped.
 
 ### Performance
 

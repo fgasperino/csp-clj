@@ -431,3 +431,81 @@
         (csp/put! to 99)
 
         (is (= 99 (csp/take! to 500)) "===> can still put to to channel")))))
+
+(defn- peak-concurrency
+  "Holds every transducer application open until n are in flight, then allows
+   time for an extra one to start before releasing them."
+  [n opts]
+  (let [from (csp/channel 100)
+        to (csp/channel 100)
+        gate (promise)
+        active (atom 0)
+        peak (atom 0)]
+    (csp/pipeline n to
+                  (map (fn [x]
+                         (swap! peak max (swap! active inc))
+                         (deref gate 5000 nil)
+                         (swap! active dec)
+                         x))
+                  from
+                  opts)
+    (dotimes [i (* 4 n)] (csp/put! from i))
+    (csp/close! from)
+    (loop [tries 500]
+      (when (and (pos? tries) (< @active n))
+        (Thread/sleep 10)
+        (recur (dec tries))))
+    (Thread/sleep 100)
+    (deliver gate true)
+    (is (= (vec (range (* 4 n)))
+           (loop [out []]
+             (if-some [v (csp/take! to 1000)]
+               (recur (conj out v))
+               out))))
+    @peak))
+
+(deftest ^:functional pipeline-limits-and-failures-tests
+
+  (testing "n is the maximum number of applications in flight"
+    (doseq [n [1 2 4 8]]
+      (is (= n (peak-concurrency n {:executor :io})) (str "n=" n))))
+
+  (testing "a throwing ex-handler does not stop the pipeline"
+    (doseq [n [1 4]]
+      (let [from (csp/channel 10)
+            to (csp/channel 10)]
+        (csp/pipeline n to
+                      (map (fn [x] (if (= x 2) (throw (ex-info "xf" {})) x)))
+                      from
+                      {:ex-handler (fn [_] (throw (ex-info "handler" {})))})
+        (csp/into-chan! from [1 2 3])
+        (is (= 1 (csp/take! to 1000)))
+        (is (= 3 (csp/take! to 1000)))
+        (is (nil? (csp/take! to 1000))))))
+
+  (testing "n=1 reports failures from the input channel"
+    (let [errors (atom [])
+          from (reify channel-protocol/Channel
+                 (take! [_] (throw (RuntimeException. "take failed")))
+                 (put! [_ _] false)
+                 (close! [_] nil)
+                 (closed? [_] false))
+          to (csp/channel 1)]
+      (csp/pipeline 1 to (map identity) from
+                    {:ex-handler #(swap! errors conj (ex-message %))})
+      (is (nil? (csp/take! to 1000)))
+      (is (= ["take failed"] @errors))))
+
+  (testing "n=1 runs the transducer on a supplied executor"
+    (with-open [exec (Executors/newSingleThreadExecutor
+                      (.factory (.name (Thread/ofPlatform) "pipeline-n1")))]
+      (let [from (csp/channel 10)
+            to (csp/channel 10)]
+        (csp/pipeline 1 to
+                      (map (fn [_] (.getName (Thread/currentThread))))
+                      from
+                      {:executor exec})
+        (csp/into-chan! from [1 2])
+        (is (= "pipeline-n1" (csp/take! to 1000)))
+        (is (= "pipeline-n1" (csp/take! to 1000)))
+        (is (nil? (csp/take! to 1000)))))))

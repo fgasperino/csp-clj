@@ -13,17 +13,19 @@
    Algorithm Overview:
    1. Virtual thread continuously takes from source
    2. For each value, uses cached tap snapshot (re-snapshots only when dirty)
-   3. Dispatches the value to each tap in order via blocking put!
-   4. A blocked tap blocks the dispatcher (strict backpressure)
+   3. Dispatches the value to each tap in order
+   4. A blocked tap blocks the dispatcher until it accepts or is removed
    5. Failed/closed taps are automatically removed
     
    Called by: csp-clj.channels/multiplex, csp-clj.core/multiplex"
   (:require
    [csp-clj.protocols.channel :as protocol-channel]
-   [csp-clj.protocols.multiplexer :as protocol-multiplexer])
+   [csp-clj.protocols.multiplexer :as protocol-multiplexer]
+   [csp-clj.channels.select :as select]
+   [csp-clj.channels.unbuffered :as unbuffered])
   (:import
    [java.util.concurrent ConcurrentHashMap]
-   [java.util.concurrent.atomic AtomicBoolean]))
+   [java.util.concurrent.atomic AtomicBoolean AtomicReference]))
 
 (set! *warn-on-reflection* true)
 
@@ -64,17 +66,28 @@
 ;; 1. ConcurrentHashMap provides weakly-consistent iterators
 ;; 2. Iterator sees state at some point at or since creation
 ;; 3. Taps added after snapshot won't receive THIS value (correct)
-;; 4. Taps removed during dispatch remain in snapshot but will receive
-;;    the current value before removal takes effect (TOCTOU tradeoff)
+;; 4. Taps removed during dispatch remain in the snapshot. One that is ready
+;;    to accept may still receive the current value (TOCTOU tradeoff); one that
+;;    would block does not
 ;;
 ;; Example scenario:
 ;;   T1: Snapshot = [tap1, tap2]
 ;;   T2: tap! adds tap3 (not in snapshot, won't receive current value)
 ;;   T1: Dispatches to tap1, tap2 from snapshot (tap3 missed - correct)
 ;;
+;; RELEASING A BLOCKED DISPATCHER
+;;
+;; untap! must free a dispatcher that is blocked putting to the removed tap.
+;; Each delivery is first tried without blocking. Only if that would block does
+;; the dispatcher select! on both the tap and the `changed` signal channel.
+;; untap!/untap-all! replace that channel and close the old one, which wakes the
+;; dispatcher so it can check whether the tap is still registered. The signal is
+;; read BEFORE the registration check, so a removal cannot slip in between.
+;; Taps that do not implement Selectable get a plain blocking put!.
+;;
 ;; ERROR HANDLING
 ;;
-;; Two failure scenarios during dispatch:
+;; Two failure scenarios during dispatch (both also call on-tap-dropped):
 ;;
 ;; 1. Tap closed during put!: put! returns false, remove from taps
 ;;    (caught by return value check)
@@ -91,9 +104,26 @@
 ;; dirty - AtomicBoolean, set by tap!/untap!/untap-all! and by failed-tap
 ;;         removal to signal the dispatch-loop to re-snapshot the tap set.
 ;;         The dispatch-loop CAS-resets it to false when it re-snapshots.
+;; changed - AtomicReference of the signal channel closed on tap removal
+;; on-tap-dropped - optional (fn [mult]) called on the dispatcher thread after
+;;                  a closed or failing tap has been removed
 ;;
 ;; See also: csp-clj.protocols.multiplexer, csp-clj.channels.pubsub (topic-based)
-(defrecord Multiplexer [source ^ConcurrentHashMap taps ex-handler ^AtomicBoolean closed ^AtomicBoolean dirty]
+(defn- signal-removal!
+  "Wakes a dispatcher that is blocked delivering to a tap."
+  [^AtomicReference changed]
+  (protocol-channel/close! (.getAndSet changed (unbuffered/create))))
+
+(defrecord Multiplexer [source ^ConcurrentHashMap taps ex-handler ^AtomicBoolean closed ^AtomicBoolean dirty
+                        ^AtomicReference changed on-tap-dropped]
+  protocol-multiplexer/MultiplexerState
+
+  (source-channel [_]
+    source)
+
+  (no-taps? [_]
+    (.isEmpty taps))
+
   protocol-multiplexer/Multiplexer
 
   ;; TOCTOU RACE HANDLING:
@@ -124,17 +154,19 @@
     nil)
 
   ;; Remove a tap channel. Safe to call from any thread.
-  ;; Due to snapshot-based dispatch, the channel may receive one
-  ;; more value before removal takes effect (TOCTOU tradeoff).
+  ;; Due to snapshot-based dispatch, a tap that is ready to accept may receive
+  ;; one more value (TOCTOU tradeoff). A blocked delivery is abandoned.
   (untap! [_ ch]
     (.remove taps ch)
     (.set dirty true)
+    (signal-removal! changed)
     nil)
 
   ;; Remove all taps. Safe to call from any thread.
   (untap-all! [_]
     (.clear taps)
     (.set dirty true)
+    (signal-removal! changed)
     nil))
 
 (defn- default-ex-handler
@@ -150,6 +182,37 @@
   (let [t (Thread/currentThread)]
     (-> t .getUncaughtExceptionHandler (.uncaughtException t ex)))
   nil)
+
+(defn- await-delivery
+  "Blocks until val is put on tap-ch or the tap is removed. Returns false only
+   if the tap rejected the value and should be dropped."
+  [^ConcurrentHashMap taps ^AtomicReference changed tap-ch val]
+  (loop []
+    (let [signal (.get changed)]
+      (if-not (.containsKey taps tap-ch)
+        true
+        (let [[ch _ res] (select/select! [[tap-ch :put val] [signal :take]] nil)]
+          ;; Anything but the signal is the tap's result. ch is compared to
+          ;; signal because a wrapper tap may report the channel it delegates to.
+          (cond
+            (identical? ch signal) (recur)
+            (some? ch) res
+            (= res :interrupted) false
+            :else (recur)))))))
+
+(defn- deliver-value
+  "Puts val on tap-ch. Returns false if the tap is closed or failed."
+  [taps changed tap-ch val]
+  (try
+    (if (instance? csp_clj.protocols.selectable.Selectable tap-ch)
+      ;; A zero timeout completes without allocating when the tap is ready.
+      (let [res (protocol-channel/put! tap-ch val 0)]
+        (if (= res :timeout)
+          (await-delivery taps changed tap-ch val)
+          res))
+      (protocol-channel/put! tap-ch val))
+    (catch Throwable _
+      false)))
 
 (defn- dispatch-loop
   "Background loop that routes messages from source to all taps.
@@ -174,7 +237,9 @@
         ^ConcurrentHashMap taps (:taps mult)
         ex-handler (:ex-handler mult)
         ^AtomicBoolean closed (:closed mult)
-        ^AtomicBoolean dirty (:dirty mult)]
+        ^AtomicBoolean dirty (:dirty mult)
+        changed (:changed mult)
+        on-tap-dropped (:on-tap-dropped mult)]
     (try
       (loop [entries nil  ;; cached snapshot, nil means "needs (re)snapshot"
              entries-set? false]  ;; have we snapshotted at least once?
@@ -206,13 +271,11 @@
                     (loop [i 0]
                       (when (< i n)
                         (let [tap-ch (key (nth entries i))]
-                          (try
-                            (when-not (protocol-channel/put! tap-ch val)
-                              (.remove taps tap-ch)
-                              (.set dirty true))
-                            (catch Throwable _
-                              (.remove taps tap-ch)
-                              (.set dirty true))))
+                          (when-not (deliver-value taps changed tap-ch val)
+                            (.remove taps tap-ch)
+                            (.set dirty true)
+                            (when on-tap-dropped
+                              (on-tap-dropped mult))))
                         (recur (inc i)))))
                   (recur entries true)))))))
       ;; Exception/Error handler: Clean up and mark closed
@@ -239,8 +302,8 @@
    the mult blocks from taking the next value from the source channel
    until all taps have accepted the current value (backpressure).
 
-   This ensures that the slowest tap controls the throughput - useful
-   for load balancing and preventing memory overflow.
+   This ensures that the slowest tap controls the throughput, which bounds
+   memory use. Removing a tap with untap! releases a blocked dispatcher.
 
    LIFECYCLE MANAGEMENT
 
@@ -255,6 +318,8 @@
 
    Options:
    - :ex-handler - Function to handle dispatch-loop errors
+   - :on-tap-dropped - Internal (fn [mult]) called after a closed or failing
+                       tap is removed; used by the publisher
 
    THREAD SAFETY
 
@@ -264,7 +329,7 @@
 
    Parameters:
      - source-ch: the source channel to read from
-     - opts: optional map with :ex-handler key
+     - opts: optional map with :ex-handler and :on-tap-dropped keys
 
    Returns:
      A Multiplexer implementing csp-clj.protocols.multiplexer/Multiplexer
@@ -281,12 +346,14 @@
      - csp-clj.core/multiplex, csp-clj.core/tap! for convenience API"
   ([source-ch]
    (create source-ch nil))
-  ([source-ch {:keys [ex-handler] :or {ex-handler default-ex-handler}}]
+  ([source-ch {:keys [ex-handler on-tap-dropped] :or {ex-handler default-ex-handler}}]
    (let [m (->Multiplexer source-ch
                           (ConcurrentHashMap.)
                           ex-handler
                           (AtomicBoolean. false)
-                          (AtomicBoolean. true))]  ;; dirty=true so first iteration snapshots
+                          (AtomicBoolean. true)  ;; dirty=true so first iteration snapshots
+                          (AtomicReference. (unbuffered/create))
+                          on-tap-dropped)]
      ;; Start the dispatch loop on a virtual thread
      (Thread/startVirtualThread
       (fn []

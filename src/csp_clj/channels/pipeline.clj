@@ -8,12 +8,13 @@
    Key Concepts for New Developers:
    - Parallelism: Multiple values processed concurrently (n workers)
    - Ordering: Output order matches input order (via CompletableFuture)
-   - Backpressure: Limited by buffer size of jobs channel (size n)
+   - Backpressure: At most n jobs in flight
    - Executor choice: :cpu for computation, :io for I/O-bound work
    
    Algorithm Overview:
-   1. Two virtual threads: ingress (takes) and egress (puts)
-   2. Jobs channel (buffered size n) limits parallelism
+   1. Two virtual threads: ingress (takes) and egress (puts). With n=1, a
+      single thread does both and steps 2-5 do not apply
+   2. Jobs channel (buffered size n-1) limits parallelism
    3. Each job wrapped in CompletableFuture for ordering
    4. Transducer applied in executor threads
    5. Egress thread puts results in order, maintains backpressure
@@ -43,7 +44,8 @@
 ;;   Submits work to executor          Puts results to 'to'
 ;;   Limits via jobs channel           Maintains ordering
 ;;
-;; The threads communicate via a buffered 'jobs' channel (size = parallelism).
+;; The threads communicate via a buffered 'jobs' channel (size = parallelism - 1;
+;; the job held by the egress thread makes up the difference).
 ;; This channel provides both work distribution and backpressure.
 ;;
 ;; ORDERING GUARANTEE VIA COMPLETABLEFUTURE
@@ -63,9 +65,9 @@
 ;;
 ;; BACKPRESSURE MECHANISM
 ;;
-;; Backpressure is provided by the jobs channel (buffered, size = n):
+;; Backpressure is provided by the jobs channel (buffered, size = n - 1):
 ;;
-;;   ;; When jobs channel is full (n futures pending)
+;;   ;; When jobs channel is full (n futures pending, including egress's)
 ;;   (put! jobs new-future)  ; BLOCKS ingress thread
 ;;
 ;; This naturally limits in-flight work to 'n' parallel operations.
@@ -73,7 +75,7 @@
 ;;
 ;; EXECUTOR STRATEGY
 ;;
-;; :cpu - Work-stealing pool (ForkJoinPool.commonPool)
+;; :cpu - Work-stealing pool (Executors/newWorkStealingPool)
 ;;        Best for CPU-bound work (computation, transformation)
 ;;        Shares threads across all :cpu pipelines
 ;;
@@ -112,7 +114,7 @@
 ;;
 ;; WHY SHARED (defonce):
 ;; - Prevents thread pool explosion when many pipelines created
-;; - Reuses ForkJoinPool.commonPool threads efficiently
+;; - Reuses one work-stealing pool across pipelines
 ;; - Lifecycle: Created once, lives until JVM exit
 ;;
 ;; WHY NEVER SHUTDOWN:
@@ -167,6 +169,35 @@
     (-> t .getUncaughtExceptionHandler (.uncaughtException t ex)))
   nil)
 
+(defn- report!
+  "Calls ex-handler with t. A handler that itself throws is reported through the
+   default handler, so that it cannot stop the pipeline."
+  [ex-handler t]
+  (try
+    (ex-handler t)
+    (catch Throwable h
+      (default-ex-handler h))))
+
+(defn- transform
+  "Applies xf to [v]. Returns no results if the transducer throws."
+  [xf ex-handler v]
+  (try
+    (into [] xf [v])
+    (catch Throwable e
+      (report! ex-handler e)
+      [])))
+
+(defn- emit!
+  "Puts the non-nil results on to, in order. Returns false once to is closed."
+  [to results]
+  (loop [rs (seq results)]
+    (if rs
+      (let [r (first rs)]
+        (if (or (nil? r) (channel-protocol/put! to r))
+          (recur (next rs))
+          false))
+      true)))
+
 (defn pipeline
   "Takes elements from the from channel and supplies them to the to
    channel, subject to the transducer xf, with parallelism n.
@@ -176,7 +207,7 @@
 
    Algorithm:
    - Ingress thread: Takes from 'from', submits work as CompletableFuture
-   - Jobs channel (size n): Limits in-flight work, provides backpressure
+   - Jobs channel (size n-1): Limits in-flight work, provides backpressure
    - Executor threads: Apply transducer to each value
    - Egress thread: Takes futures in order, puts results to 'to'
 
@@ -188,8 +219,15 @@
 
    BACKPRESSURE
 
-   The jobs channel (buffered with size n) provides natural backpressure.
+   The jobs channel (buffered with size n-1) provides natural backpressure.
    When full, the ingress thread blocks on put!, stalling the input.
+
+   PARALLELISM
+
+   At most n transducer applications are in flight. n below 2 means one.
+
+   A custom ExecutorService must run every task it accepts. If it silently
+   discards one (DiscardPolicy, shutdownNow), the pipeline waits forever.
 
    TRANSDUCER INPUT FORMAT
 
@@ -205,9 +243,10 @@
 
    EXCEPTION HANDLING
 
-   Both ingress and egress threads catch Throwable (not just Exception).
-   This ensures Error types (OutOfMemoryError, StackOverflowError) are
-   reported via the :ex-handler and channels are properly cleaned up.
+   All pipeline threads catch Throwable (not just Exception). This ensures
+   Error types (OutOfMemoryError, StackOverflowError) are reported via the
+   :ex-handler and channels are properly cleaned up. A transducer failure
+   drops that input and processing continues, even if :ex-handler throws.
 
    SHARED EXECUTORS WARNING
 
@@ -216,8 +255,9 @@
 
    Options:
    - :close? (default true) - Close the to channel when from channel closes
-   - :executor (default :cpu) - :cpu (work stealing) or :io (virtual threads)
-   - :ex-handler - Function to handle exceptions during transduction
+   - :executor (default :cpu) - :cpu (work stealing), :io (virtual threads) or
+                                an ExecutorService
+   - :ex-handler - Function called on failures
 
    Parameters:
      - n: parallelism level (number of concurrent operations)
@@ -244,47 +284,35 @@
                   :or {close? true
                        executor :cpu
                        ex-handler default-ex-handler}}]
-   (if (= n 1)
-      ;; N=1 FAST PATH: single virtual thread, no CompletableFuture, no jobs
-      ;; channel, no executor submission. With parallelism=1 there is no
-      ;; concurrency to exploit, so the future + jobs round-trip + executor
-      ;; hop are pure overhead. This path applies the transducer synchronously
-      ;; on a single virtual thread.
-      ;;
-      ;; Preserved semantics (same as the n>1 path):
-      ;; - Output order matches input order (trivially — single thread).
-      ;; - Transducer applied to [v] (single-element vector).
-      ;; - nil from `from` is EOF; boolean false is a legal value and passes
-      ;;   through (only nil terminates the input loop).
-      ;; - Nil results from the transducer are skipped.
-      ;; - :close? controls whether `to` is closed when `from` closes.
-      ;; - :ex-handler is called on transducer exceptions; the loop continues.
-      ;; - Early termination: if put! to `to` returns false (output closed),
-      ;;   the loop stops immediately (matches egress closing jobs in n>1).
-      ;; - :executor is accepted but unused (no executor submission).
-     (do
+   (if (<= n 1)
+      ;; N=1 FAST PATH: one virtual thread, no jobs channel. With the default
+      ;; executors the transducer runs on that thread. A caller-supplied
+      ;; ExecutorService runs it instead, and the thread waits for each result,
+      ;; so at most one application is in flight either way.
+     (let [^ExecutorService exec (when (instance? ExecutorService executor)
+                                   executor)
+           apply-xf (if exec
+                      (fn [v]
+                        (let [f (CompletableFuture.)]
+                          (.execute exec
+                                    (fn []
+                                      (try
+                                        (.complete f (transform xf ex-handler v))
+                                        (finally
+                                          (.complete f [])))))
+                          (.get f)))
+                      (fn [v]
+                        (transform xf ex-handler v)))]
        (Thread/startVirtualThread
         (fn []
           (try
             (loop []
               (let [v (channel-protocol/take! from)]
                 (when-not (nil? v)
-                  (let [results (try
-                                  (into [] xf [v])
-                                  (catch Throwable e
-                                    (ex-handler e)
-                                    []))
-                        keep-going? (loop [rs (seq results)]
-                                      (if rs
-                                        (let [r (first rs)]
-                                          (if (nil? r)
-                                            (recur (next rs))
-                                            (if (channel-protocol/put! to r)
-                                              (recur (next rs))
-                                              false)))
-                                        true))]
-                    (when keep-going?
-                      (recur))))))
+                  (when (emit! to (apply-xf v))
+                    (recur)))))
+            (catch Throwable t
+              (report! ex-handler t))
             (finally
               (when close?
                 (channel-protocol/close! to))))))
@@ -293,7 +321,9 @@
       ;; N>1 PATH: two virtual threads (ingress + egress) + jobs channel +
       ;; CompletableFuture for ordering.
      (let [exec (get-executor executor)
-           jobs (buffered/create n)]
+           ;; The egress thread holds one job while the rest wait here, so a
+           ;; buffer of n-1 gives exactly n applications in flight.
+           jobs (buffered/create (dec n))]
 
         ;; EGRESS THREAD: Takes futures in order, puts results in order
        (Thread/startVirtualThread
@@ -310,18 +340,7 @@
                          ;; This maintains ordering: we wait for f1 even if f2 finished first
                         results (.get f)
                          ;; Transducer applied to [v] produces 0-N results (sequence)
-                        keep-going? (loop [rs (seq results)]
-                                      (if rs
-                                        (let [v (first rs)]
-                                          (if (nil? v)
-                                             ;; Skip nil values from transducer
-                                            (recur (next rs))
-                                            (if (channel-protocol/put! to v)
-                                               ;; Successfully put to output, continue
-                                              (recur (next rs))
-                                               ;; Output channel closed - signal early termination
-                                              false)))
-                                        true))]
+                        keep-going? (emit! to results)]
                     (if keep-going?
                       (recur)
                        ;; Output closed: close jobs to signal ingress to stop immediately
@@ -330,7 +349,7 @@
              ;; Error types (OOM, StackOverflow) are reported via ex-handler and
              ;; channels are always closed properly.
             (catch Throwable t
-              (ex-handler t))
+              (report! ex-handler t))
             (finally
                ;; Always cleanup: close jobs and optionally close output
               (channel-protocol/close! jobs)
@@ -349,7 +368,7 @@
                   nil
                   (let [f (CompletableFuture.)]
                      ;; BLOCKING POINT: Put future onto jobs queue
-                     ;; This limits parallelism to n because jobs is buffered with size n
+                     ;; This limits parallelism to n: n-1 jobs here plus one at egress
                      ;; When full, this blocks, applying backpressure to the source
                     (if (channel-protocol/put! jobs f)
                       (do
@@ -360,13 +379,9 @@
                           (.execute exec
                                     (fn []
                                       (try
-                                        (let [results (into [] xf [v])]
-                                          (.complete f results))
-                                        (catch Throwable e
-                                          (try
-                                            (ex-handler e)
-                                            (finally
-                                              (.complete f [])))))))
+                                        (.complete f (transform xf ex-handler v))
+                                        (finally
+                                          (.complete f [])))))
                           (catch Throwable e
                             (.complete f [])
                             (throw e)))
@@ -376,7 +391,7 @@
                       nil)))))
              ;; Catch all exceptions/errors for reporting
             (catch Throwable t
-              (ex-handler t))
+              (report! ex-handler t))
             (finally
                ;; Signal egress to drain and exit
               (channel-protocol/close! jobs)))))

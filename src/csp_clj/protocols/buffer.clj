@@ -8,10 +8,12 @@
    Key Concepts for New Developers:
    - Buffers are not thread-safe by design
    - Channels handle synchronization around buffer operations
-   - Currently only FixedBuffer is implemented
+   - A buffer whose full? is always false never blocks puts
    
    Implementations:
-   - csp-clj.buffers.fixed/FixedBuffer")
+   - csp-clj.buffers.fixed/FixedBuffer
+   - csp-clj.buffers.dropping/DroppingBuffer
+   - csp-clj.buffers.sliding/SlidingBuffer")
 
 (set! *warn-on-reflection* true)
 
